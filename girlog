@@ -1,0 +1,626 @@
+#!/usr/bin/env python3
+"""girlog -- render Claude Code daemon TUI logs as a live screen.
+
+The GIR daemons run `claude` under script(1), so their .log files are raw
+PTY redraw streams: cursor-movement escape codes, not plain text. `tail -F`
+shows garbage because it starts mid-stream with no screen state and the
+moves are relative. girlog feeds the stream through a small terminal
+emulator and shows the reconstructed screen -- as if you were sitting in
+the daemon's TUI.
+
+Usage:
+  girlog                     list daemons and their logs
+  girlog <name>              follow a daemon's screen live (Ctrl-C quits)
+  girlog <name> -s           render the current screen once and exit
+  girlog <name> -p           snapshot, ANSI stripped (pipe/grep friendly)
+  girlog <name> --full       replay the whole log, not just the recent tail
+  girlog <name> --fill       fill the live render to your terminal size
+  girlog /path/to/file.log   works on any raw log path
+  girlog --rows N --cols N   override geometry (default 80x24, the PTY size)
+
+Zero dependencies -- pure Python 3 standard library.
+"""
+import argparse
+import codecs
+import glob
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+LOG_DIR = os.path.expanduser("~/Library/Logs")
+LOG_GLOB = os.path.join(LOG_DIR, "claude-assistant*.log")
+TAIL_BYTES = 512 * 1024  # how much of the tail to replay for a quick resync
+
+
+# ---------------------------------------------------------------- discovery
+
+def daemon_name(path):
+    b = os.path.basename(path)
+    if b.endswith(".log"):
+        b = b[:-4]
+    if b == "claude-assistant":
+        return "assistant"
+    if b.startswith("claude-assistant-"):
+        return b[len("claude-assistant-"):]
+    return b
+
+
+def find_logs():
+    return sorted(glob.glob(LOG_GLOB))
+
+
+def resolve(target):
+    """Map a daemon name (or a path) to a log file path."""
+    if os.sep in target or target.endswith(".log"):
+        p = os.path.expanduser(target)
+        if os.path.exists(p):
+            return p
+    logs = find_logs()
+    exact = [p for p in logs if daemon_name(p) == target]
+    if exact:
+        return exact[0]
+    pref = [p for p in logs if daemon_name(p).startswith(target)]
+    if len(pref) == 1:
+        return pref[0]
+    return None
+
+
+def running_pids():
+    """Map daemon name -> pid string for loaded com.claude.assistant agents."""
+    try:
+        out = subprocess.run(["launchctl", "list"], capture_output=True,
+                             text=True, timeout=5).stdout
+    except Exception:
+        return {}
+    res = {}
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3 and parts[2].startswith("com.claude.assistant"):
+            name = parts[2][len("com.claude.assistant"):].lstrip(".") or "assistant"
+            res[name] = parts[0]
+    return res
+
+
+# ----------------------------------------------------------- emulator core
+
+class SGR:
+    """Graphic-rendition state: parsed, not blindly concatenated."""
+
+    __slots__ = ("fg", "bg", "bold", "dim", "italic", "underline",
+                 "reverse", "strike")
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.fg = self.bg = None
+        self.bold = self.dim = self.italic = False
+        self.underline = self.reverse = self.strike = False
+
+    def snapshot(self):
+        return (self.fg, self.bg, self.bold, self.dim, self.italic,
+                self.underline, self.reverse, self.strike)
+
+    def restore(self, snap):
+        (self.fg, self.bg, self.bold, self.dim, self.italic,
+         self.underline, self.reverse, self.strike) = snap
+
+    def prefix(self):
+        codes = []
+        if self.bold:
+            codes.append("1")
+        if self.dim:
+            codes.append("2")
+        if self.italic:
+            codes.append("3")
+        if self.underline:
+            codes.append("4")
+        if self.reverse:
+            codes.append("7")
+        if self.strike:
+            codes.append("9")
+        if self.fg:
+            codes.append(self.fg)
+        if self.bg:
+            codes.append(self.bg)
+        return "\x1b[" + ";".join(codes) + "m" if codes else ""
+
+    def apply(self, params):
+        parts = params.split(";") if params else ["0"]
+        i = 0
+        while i < len(parts):
+            p = parts[i] or "0"
+            if p == "0":
+                self.reset()
+            elif p == "1":
+                self.bold = True
+            elif p == "2":
+                self.dim = True
+            elif p == "3":
+                self.italic = True
+            elif p == "4":
+                self.underline = True
+            elif p == "7":
+                self.reverse = True
+            elif p == "9":
+                self.strike = True
+            elif p == "22":
+                self.bold = self.dim = False
+            elif p == "23":
+                self.italic = False
+            elif p == "24":
+                self.underline = False
+            elif p == "27":
+                self.reverse = False
+            elif p == "29":
+                self.strike = False
+            elif p == "39":
+                self.fg = None
+            elif p == "49":
+                self.bg = None
+            elif p in ("38", "48"):
+                attr = "fg" if p == "38" else "bg"
+                mode = parts[i + 1] if i + 1 < len(parts) else ""
+                if mode == "5" and i + 2 < len(parts):
+                    setattr(self, attr, "%s;5;%s" % (p, parts[i + 2]))
+                    i += 2
+                elif mode == "2" and i + 4 < len(parts):
+                    setattr(self, attr, "%s;2;%s;%s;%s" % (
+                        p, parts[i + 2], parts[i + 3], parts[i + 4]))
+                    i += 4
+                else:
+                    i += 1
+            elif p.isdigit():
+                n = int(p)
+                if 30 <= n <= 37 or 90 <= n <= 97:
+                    self.fg = p
+                elif 40 <= n <= 47 or 100 <= n <= 107:
+                    self.bg = p
+            i += 1
+
+
+class Screen:
+    """A tiny terminal emulator: tracks a cell grid and a cursor.
+
+    Each cell is [style, char] where style is the minimal SGR escape
+    prefix in effect when the char was written -- so colors survive to
+    the render without us having to re-interpret them.
+    """
+
+    def __init__(self, rows=24, cols=80):
+        self.rows = rows
+        self.cols = cols
+        self.grid = [self.blank_row() for _ in range(rows)]
+        self.cur_row = 0
+        self.cur_col = 0
+        self.sgr = SGR()
+        self.style = ""
+        self.saved = (0, 0, self.sgr.snapshot())
+        self.top = 0
+        self.bot = rows - 1
+
+    def blank_row(self):
+        return [["", " "] for _ in range(self.cols)]
+
+    def _clamprow(self, r):
+        return max(0, min(self.rows - 1, r))
+
+    def _clampcol(self, c):
+        return max(0, min(self.cols - 1, c))
+
+    # -- scrolling -------------------------------------------------------
+    def scroll_up(self, n=1):
+        for _ in range(n):
+            del self.grid[self.top]
+            self.grid.insert(self.bot, self.blank_row())
+
+    def scroll_down(self, n=1):
+        for _ in range(n):
+            del self.grid[self.bot]
+            self.grid.insert(self.top, self.blank_row())
+
+    # -- character output ------------------------------------------------
+    def _putc(self, ch):
+        if self.cur_col >= self.cols:
+            self.cur_col = 0
+            self._linefeed()
+        self.grid[self.cur_row][self.cur_col] = [self.style, ch]
+        self.cur_col += 1
+
+    def _linefeed(self):
+        if self.cur_row >= self.bot:
+            self.scroll_up(1)
+        else:
+            self.cur_row += 1
+
+    # -- erase / edit ----------------------------------------------------
+    def _el(self, mode):
+        row = self.grid[self.cur_row]
+        if mode == 0:
+            rng = range(self.cur_col, self.cols)
+        elif mode == 1:
+            rng = range(0, min(self.cur_col + 1, self.cols))
+        else:
+            rng = range(self.cols)
+        for c in rng:
+            row[c] = ["", " "]
+
+    def _ed(self, mode):
+        if mode == 0:
+            for c in range(self.cur_col, self.cols):
+                self.grid[self.cur_row][c] = ["", " "]
+            for r in range(self.cur_row + 1, self.rows):
+                self.grid[r] = self.blank_row()
+        elif mode == 1:
+            for r in range(0, self.cur_row):
+                self.grid[r] = self.blank_row()
+            for c in range(0, min(self.cur_col + 1, self.cols)):
+                self.grid[self.cur_row][c] = ["", " "]
+        else:
+            self.grid = [self.blank_row() for _ in range(self.rows)]
+
+    def _insert_lines(self, n):
+        if not self.top <= self.cur_row <= self.bot:
+            return
+        for _ in range(min(n, self.bot - self.cur_row + 1)):
+            del self.grid[self.bot]
+            self.grid.insert(self.cur_row, self.blank_row())
+
+    def _delete_lines(self, n):
+        if not self.top <= self.cur_row <= self.bot:
+            return
+        for _ in range(min(n, self.bot - self.cur_row + 1)):
+            del self.grid[self.cur_row]
+            self.grid.insert(self.bot, self.blank_row())
+
+    def _delete_chars(self, n):
+        row = self.grid[self.cur_row]
+        for _ in range(min(n, self.cols - self.cur_col)):
+            del row[self.cur_col]
+            row.append(["", " "])
+
+    def _insert_chars(self, n):
+        row = self.grid[self.cur_row]
+        for _ in range(min(n, self.cols - self.cur_col)):
+            row.insert(self.cur_col, ["", " "])
+            del row[-1]
+
+    def _erase_chars(self, n):
+        row = self.grid[self.cur_row]
+        for c in range(self.cur_col, min(self.cols, self.cur_col + n)):
+            row[c] = ["", " "]
+
+    # -- SGR (colors/styles) --------------------------------------------
+    def _sgr(self, params):
+        self.sgr.apply(params)
+        self.style = self.sgr.prefix()
+
+    # -- escape dispatch -------------------------------------------------
+    def _csi(self, params, final):
+        if params.startswith("?"):
+            return  # private mode set/reset -- ignored
+        nums = []
+        for part in params.split(";"):
+            try:
+                nums.append(int(part) if part else None)
+            except ValueError:
+                nums.append(None)
+
+        def arg(idx, default):
+            if idx < len(nums) and nums[idx] is not None:
+                return nums[idx]
+            return default
+
+        n1 = arg(0, 1)
+        if final == "m":
+            self._sgr(params)
+        elif final in "AF":
+            self.cur_row = max(self.top, self.cur_row - max(1, n1))
+            if final == "F":
+                self.cur_col = 0
+        elif final in "BE":
+            self.cur_row = min(self.bot, self.cur_row + max(1, n1))
+            if final == "E":
+                self.cur_col = 0
+        elif final == "C":
+            self.cur_col = min(self.cols - 1, self.cur_col + max(1, n1))
+        elif final == "D":
+            self.cur_col = max(0, self.cur_col - max(1, n1))
+        elif final in ("G", "`"):
+            self.cur_col = self._clampcol(n1 - 1)
+        elif final == "d":
+            self.cur_row = self._clamprow(n1 - 1)
+        elif final in ("H", "f"):
+            self.cur_row = self._clamprow(arg(0, 1) - 1)
+            self.cur_col = self._clampcol(arg(1, 1) - 1)
+        elif final == "J":
+            self._ed(arg(0, 0))
+        elif final == "K":
+            self._el(arg(0, 0))
+        elif final == "L":
+            self._insert_lines(max(1, n1))
+        elif final == "M":
+            self._delete_lines(max(1, n1))
+        elif final == "P":
+            self._delete_chars(max(1, n1))
+        elif final == "X":
+            self._erase_chars(max(1, n1))
+        elif final == "@":
+            self._insert_chars(max(1, n1))
+        elif final == "S":
+            self.scroll_up(max(1, n1))
+        elif final == "T":
+            self.scroll_down(max(1, n1))
+        elif final == "r":
+            self.top = self._clamprow(arg(0, 1) - 1)
+            self.bot = self._clamprow(arg(1, self.rows) - 1)
+            self.cur_row, self.cur_col = self.top, 0
+        elif final == "s":
+            self.saved = (self.cur_row, self.cur_col, self.sgr.snapshot())
+        elif final == "u":
+            self.cur_row, self.cur_col, snap = self.saved
+            self.sgr.restore(snap)
+            self.style = self.sgr.prefix()
+        # any other final byte: ignored
+
+    def _escape(self, s, i):
+        n = len(s)
+        if i + 1 >= n:
+            return n
+        nx = s[i + 1]
+        if nx == "[":
+            j = i + 2
+            while j < n and not ("\x40" <= s[j] <= "\x7e"):
+                j += 1
+            if j >= n:
+                return n
+            self._csi(s[i + 2:j], s[j])
+            return j + 1
+        if nx == "]":  # OSC -- ends at BEL or ST
+            j = i + 2
+            while j < n and s[j] != "\x07" and not (
+                    s[j] == "\x1b" and j + 1 < n and s[j + 1] == "\\"):
+                j += 1
+            if j >= n:
+                return n
+            return j + (2 if s[j] == "\x1b" else 1)
+        if nx in "()*+":  # charset designation
+            return i + 3
+        if nx == "M":  # reverse index
+            if self.cur_row <= self.top:
+                self.scroll_down(1)
+            else:
+                self.cur_row -= 1
+            return i + 2
+        if nx == "7":
+            self.saved = (self.cur_row, self.cur_col, self.sgr.snapshot())
+            return i + 2
+        if nx == "8":
+            self.cur_row, self.cur_col, snap = self.saved
+            self.sgr.restore(snap)
+            self.style = self.sgr.prefix()
+            return i + 2
+        return i + 2
+
+    # -- public feed -----------------------------------------------------
+    def feed(self, text):
+        i = 0
+        n = len(text)
+        while i < n:
+            c = text[i]
+            if c == "\x1b":
+                i = self._escape(text, i)
+                continue
+            if c == "\r":
+                self.cur_col = 0
+            elif c == "\n":
+                self._linefeed()
+            elif c == "\b":
+                self.cur_col = max(0, self.cur_col - 1)
+            elif c == "\t":
+                self.cur_col = min(self.cols - 1, (self.cur_col // 8 + 1) * 8)
+            elif c == "\x07":
+                pass
+            elif ord(c) >= 32:
+                self._putc(c)
+            i += 1
+
+    # -- render ----------------------------------------------------------
+    def render_lines(self, color=True):
+        out = []
+        for row in self.grid:
+            if not color:
+                out.append("".join(ch for _, ch in row).rstrip())
+                continue
+            parts = []
+            cur = None
+            for style, ch in row:
+                if style != cur:
+                    parts.append("\x1b[0m" + style)
+                    cur = style
+                parts.append(ch)
+            parts.append("\x1b[0m")
+            out.append("".join(parts))
+        return out
+
+
+# ----------------------------------------------------------- build / follow
+
+def build_screen(path, rows, cols, full):
+    """Replay a log file into a fresh Screen. Returns (screen, byte_offset)."""
+    sc = Screen(rows, cols)
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        if full or size <= TAIL_BYTES:
+            data = f.read()
+        else:
+            f.seek(size - TAIL_BYTES)
+            data = f.read()
+            anchors = [data.find(a) for a in (b"\x1b[2J", b"\x1b[H", b"\x1b[1;1H")]
+            anchors = [x for x in anchors if x != -1]
+            if anchors:
+                data = data[min(anchors):]
+    sc.feed(codecs.getincrementaldecoder("utf-8")("replace").decode(data))
+    return sc, size
+
+
+def paint(sc, name, offset):
+    cols = sc.cols
+    hdr = " girlog ▸ %s   %.1f MB   live · Ctrl-C to quit " % (
+        name, offset / 1e6)
+    hdr = hdr[:cols].ljust(cols)
+    buf = ["\x1b[H", "\x1b[7m" + hdr + "\x1b[0m\x1b[K"]
+    for ln in sc.render_lines(color=True):
+        buf.append("\r\n" + ln + "\x1b[K")
+    buf.append("\x1b[J")
+    sys.stdout.write("".join(buf))
+    sys.stdout.flush()
+
+
+def follow(path, name, rows, cols, full):
+    sc, offset = build_screen(path, rows, cols, full)
+    dec = codecs.getincrementaldecoder("utf-8")("replace")
+    sys.stdout.write("\x1b[?1049h\x1b[?25l")  # alt screen, hide cursor
+    try:
+        last_paint = 0.0
+        dirty = True
+        while True:
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                size = offset
+            if size < offset:  # log rotated or truncated -- rebuild
+                sc, offset = build_screen(path, rows, cols, full)
+                dec = codecs.getincrementaldecoder("utf-8")("replace")
+                dirty = True
+            elif size > offset:
+                with open(path, "rb") as f:
+                    f.seek(offset)
+                    data = f.read()
+                offset += len(data)
+                sc.feed(dec.decode(data))
+                dirty = True
+            now = time.time()
+            if dirty and now - last_paint >= 0.12:
+                paint(sc, name, offset)
+                last_paint = now
+                dirty = False
+            time.sleep(0.08)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sys.stdout.write("\x1b[?25h\x1b[?1049l")  # restore
+        sys.stdout.flush()
+
+
+# ------------------------------------------------------------------- listing
+
+def human_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return ("%.0f%s" if unit == "B" else "%.1f%s") % (n, unit)
+        n /= 1024
+
+
+def human_age(secs):
+    secs = int(secs)
+    if secs < 90:
+        return "%ds ago" % secs
+    if secs < 5400:
+        return "%dm ago" % (secs // 60)
+    if secs < 172800:
+        return "%dh ago" % (secs // 3600)
+    return "%dd ago" % (secs // 86400)
+
+
+def cmd_list():
+    logs = find_logs()
+    if not logs:
+        print("No daemon logs found in %s" % LOG_DIR)
+        return 1
+    pids = running_pids()
+    now = time.time()
+    rows = []
+    for p in logs:
+        name = daemon_name(p)
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        pid = pids.get(name)
+        if pid and pid != "-":
+            state, color = "up " + pid, "\x1b[32m"
+        elif pid == "-":
+            state, color = "stopped", "\x1b[33m"
+        else:
+            state, color = "-", "\x1b[90m"
+        rows.append((name, state, color, human_size(st.st_size),
+                     human_age(now - st.st_mtime), p))
+    nw = max([len("DAEMON")] + [len(r[0]) for r in rows])
+    sw = max([len("STATE")] + [len(r[1]) for r in rows])
+    print("\x1b[1m%-*s  %-*s  %8s  %12s   %s\x1b[0m" % (
+        nw, "DAEMON", sw, "STATE", "SIZE", "LAST WRITE", "LOG"))
+    for name, state, color, size, age, p in rows:
+        print("%-*s  %s%-*s\x1b[0m  %8s  %12s   %s" % (
+            nw, name, color, sw, state, size, age, p))
+    print("\nWatch one live:  \x1b[1mgirlog <daemon>\x1b[0m"
+          "      Snapshot:  \x1b[1mgirlog <daemon> -s\x1b[0m")
+    return 0
+
+
+# ---------------------------------------------------------------------- main
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="girlog", description="Render Claude daemon TUI logs as a screen.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="With no DAEMON, lists available daemon logs.")
+    ap.add_argument("daemon", nargs="?", help="daemon name or a path to a .log")
+    ap.add_argument("-l", "--list", action="store_true", help="list daemons")
+    ap.add_argument("-s", "--snapshot", action="store_true",
+                    help="render the current screen once and exit")
+    ap.add_argument("-p", "--plain", action="store_true",
+                    help="snapshot with ANSI stripped (pipe/grep friendly)")
+    ap.add_argument("--full", action="store_true",
+                    help="replay the entire log, not just the recent tail")
+    ap.add_argument("--fill", action="store_true",
+                    help="auto-fit geometry to your current terminal size "
+                         "(overrides --rows/--cols if set)")
+    ap.add_argument("--rows", type=int, default=24, help="PTY rows (default 24)")
+    ap.add_argument("--cols", type=int, default=80, help="PTY cols (default 80)")
+    args = ap.parse_args(argv)
+    if args.fill and sys.stdout.isatty():
+        sz = shutil.get_terminal_size(fallback=(args.cols, args.rows))
+        args.rows = max(8, sz.lines - 1)  # reserve 1 row for the header bar
+        args.cols = max(20, sz.columns)
+
+    if args.list or not args.daemon:
+        return cmd_list()
+
+    path = resolve(args.daemon)
+    if not path:
+        sys.stderr.write("girlog: no daemon log matches '%s'\n" % args.daemon)
+        sys.stderr.write("Try 'girlog' to list available daemons.\n")
+        return 1
+    name = daemon_name(path)
+
+    if args.snapshot or args.plain:
+        sc, off = build_screen(path, args.rows, args.cols, args.full)
+        lines = sc.render_lines(color=not args.plain)
+        while lines and lines[-1].strip() in ("", "\x1b[0m"):
+            lines.pop()
+        sys.stdout.write("\n".join(lines) + "\n")
+        return 0
+
+    if not sys.stdout.isatty():
+        sys.stderr.write("girlog: live follow needs a terminal; "
+                         "use -s for a snapshot.\n")
+        return 1
+    follow(path, name, args.rows, args.cols, args.full)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
