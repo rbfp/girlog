@@ -27,7 +27,7 @@ I run several long-lived [Claude Code](https://docs.claude.com/en/docs/claude-co
 `girlog` is a single Python 3 script with no dependencies. Put it on your `PATH`:
 
 ```bash
-curl -O https://raw.githubusercontent.com/<OWNER>/girlog/main/girlog
+curl -O https://raw.githubusercontent.com/rbfp/girlog/main/girlog
 chmod +x girlog
 mv girlog /usr/local/bin/
 ```
@@ -35,7 +35,7 @@ mv girlog /usr/local/bin/
 Or clone the repo and symlink:
 
 ```bash
-git clone https://github.com/<OWNER>/girlog.git
+git clone https://github.com/rbfp/girlog.git
 ln -s "$PWD/girlog/girlog" /usr/local/bin/girlog
 ```
 
